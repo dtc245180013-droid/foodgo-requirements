@@ -1,0 +1,60 @@
+name: CI/CD + AI Pipeline for RM
+
+on:
+  issues:
+    types: [opened]
+  push:
+    branches: [main]
+
+permissions:
+  issues: write
+  contents: read
+
+jobs:
+  ai-triage-new-issue:
+    if: github.event_name == 'issues'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Classify issue with LLM API (or fallback rule-based)
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/simulate_ai_pipeline.py \
+            --mode github-issue \
+            --title "${{ github.event.issue.title }}" \
+            --body "${{ github.event.issue.body }}" \
+            --issue-number "${{ github.event.issue.number }}"
+
+  ci-test-and-rm-sync:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run automated tests
+        id: run_tests
+        continue-on-error: true
+        run: |
+          echo "Running unit & integration tests..."
+          python3 -m unittest discover -s tests || exit 1
+
+      - name: Sync RM on test pass or fail
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          COMMIT_MSG=$(git log -1 --pretty=%B)
+          ISSUE_NUM=$(echo "$COMMIT_MSG" | grep -oP '#\K\d+' | head -n 1 || true)
+          COMMIT_AUTHOR=$(git log -1 --pretty=%an)
+
+          if [ "${{ steps.run_tests.outcome }}" == "success" ]; then
+            if [ -n "$ISSUE_NUM" ]; then
+              gh issue comment "$ISSUE_NUM" --body "Build passed on commit $(git rev-parse --short HEAD). Ready for review."
+              gh issue edit "$ISSUE_NUM" --remove-label "in-progress" --add-label "ready-for-dev" || true
+            fi
+          else
+            gh issue create \
+              --title "[BUG] CI Test failed on commit $(git rev-parse --short HEAD)" \
+              --body "Commit \`$COMMIT_MSG\` by **$COMMIT_AUTHOR** failed CI tests. Related issue: #${ISSUE_NUM:-N/A}" \
+              --label "bug,P0-Critical"
+          fi
